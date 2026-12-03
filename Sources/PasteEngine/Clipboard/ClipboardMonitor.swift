@@ -1,0 +1,618 @@
+import AppKit
+import Foundation
+import UniformTypeIdentifiers
+
+// MARK: - Captured content
+
+/// One clipboard capture. The monitor decides on the main thread, from pasteboard metadata only,
+/// whether a change may be read at all; the content itself is then read off the main thread (a
+/// Universal Clipboard item or a lazily promised image can take seconds to arrive). Heavy work
+/// (image normalization, thumbnails, OCR, classification, hashing, encryption) happens later, in
+/// whoever consumes `ClipboardMonitor.onCapture`.
+struct CapturedContent: Sendable {
+    enum Payload: Sendable {
+        /// Plain text plus its original formatting when the source provided it and "keep formatting"
+        /// is on: RTF and/or the raw HTML bytes (Chromium/Electron apps describe formatted selections
+        /// as HTML only). Both are stored and written back as-is — HTML is never parsed or rendered.
+        case text(String, rtf: Data?, html: Data? = nil)
+        case image(Data, uti: String)
+        case files([URL])
+    }
+
+    var payload: Payload
+    var sourceBundleID: String?
+    var sourceAppName: String?
+    var changeCount: Int
+    var capturedAt: Date
+    /// The source marked the copy concealed (`org.nspasteboard.ConcealedType`, password managers).
+    /// Only reaches the store when `ignoreConcealed` is off; it is then saved as a secret.
+    var isConcealed: Bool = false
+}
+
+extension CapturedContent.Payload {
+    /// The vault content type this payload becomes.
+    var contentType: ClipContentType {
+        switch self {
+        case .text: .text
+        case .image: .image
+        case .files: .file
+        }
+    }
+
+    /// Content-free description for logs ("text", "text+rtf", "text+html", "text+rtf+html", "image",
+    /// "files(3)").
+    var logDescription: String {
+        switch self {
+        case .text(_, let rtf, let html):
+            "text" + (rtf == nil ? "" : "+rtf") + (html == nil ? "" : "+html")
+        case .image: "image"
+        case .files(let urls): "files(\(urls.count))"
+        }
+    }
+}
+
+// MARK: - Monitor
+
+/// Polls a pasteboard (the general one by default) every 0.3 s and reports new content.
+///
+/// Skip rules (see SPEC §5 Module B): our own writes (marker type / `noteOwnWrite`), transient and
+/// auto-generated content (always), concealed content when `preferences.ignoreConcealed`, excluded
+/// source apps (the frontmost app, any app that was frontmost since the previous poll, and the
+/// writer an nspasteboard.org `org.nspasteboard.source` marker declares; an excluded ID also covers
+/// every ID nested under it, e.g. `com.apple.Passwords.MenuBarExtra`), images when `!captureImages`
+/// or > 25 MB (a TIFF may be up to 160 MB raw if its PNG fits 25 MB), files when `!captureFiles`,
+/// whitespace-only text (attachment placeholders U+FFFC don't count) and text > 2 MB. RTF/HTML are
+/// dropped when `!captureRichText`.
+///
+/// Threading: `checkForChanges` runs the skip rules that need only metadata on the main actor and
+/// reads the content on a background task, so a slow provider never freezes the UI. A result whose
+/// pasteboard has changed in the meantime is dropped; the next poll handles the newer content.
+@MainActor
+final class ClipboardMonitor {
+    /// Why a pasteboard change was not captured. Content-free, safe to log.
+    /// `superseded`: the pasteboard changed while it was being read; the next poll reads the newer content.
+    enum SkipReason: String, Sendable, CaseIterable {
+        case empty, ownWrite, transient, concealed, excludedApp, filesDisabled, imagesDisabled,
+             imageTooLarge, whitespaceOnly, textTooLarge, unsupported, superseded
+    }
+
+    nonisolated static let pollInterval: TimeInterval = 0.3
+    /// Apps that were frontmost this long before a poll (or since the previous poll, whichever is
+    /// longer) may still have made the copy it detects.
+    nonisolated static let appSwitchGrace: TimeInterval = pollInterval + 0.15
+    /// Images larger than this are never captured.
+    nonisolated static let maxImageBytes = 25 * 1024 * 1024
+    /// Uncompressed TIFF (all that NSImage/WebKit copies provide) up to this size is converted to PNG
+    /// while reading and captured if the PNG fits `maxImageBytes` (a 12 MP photo is ~48 MB raw).
+    nonisolated static let maxRawTIFFBytes = 160 * 1024 * 1024
+    /// Text larger than this (UTF-8) is never captured.
+    nonisolated static let maxTextBytes = 2 * 1024 * 1024
+    /// RTF larger than this is dropped (the plain text is still captured).
+    nonisolated static let maxRTFBytes = 8 * 1024 * 1024
+    /// HTML larger than this is dropped (the plain text is still captured).
+    nonisolated static let maxHTMLBytes = 8 * 1024 * 1024
+
+    /// Always skipped, regardless of preferences (nspasteboard.org transient / auto-generated).
+    nonisolated static let transientTypes: Set<String> = [
+        "org.nspasteboard.TransientType",
+        "org.nspasteboard.AutoGeneratedType",
+        "de.petermaurer.TransientPasteboardType",
+        "com.typeit4me.clipping",
+        "Pasteboard generator type",
+        // How the pasteboard server reports the legacy (non-UTI) name above on individual items.
+        "dyn.ah62d4rv4gu8za2pxsvw0e55bsmwca35fr3w1e2pyr73ca7d3sbwu",
+    ]
+
+    /// Skipped when `preferences.ignoreConcealed` (password managers).
+    nonisolated static let concealedTypes: Set<String> = [
+        AppEnvironment.concealedPasteboardType.rawValue,
+        "com.agilebits.onepassword",
+        "net.antelle.keeweb",
+    ]
+
+    /// nspasteboard.org marker whose string value is the bundle ID of the app that wrote the content.
+    /// Any app can write it, so it may only tighten exclusion (and refine attribution), never loosen it.
+    nonisolated static let sourceMarkerType = "org.nspasteboard.source"
+
+    /// Image representations we capture, in order of preference: PNG (lossless, stored as-is), then
+    /// compact originals (an animated GIF first), TIFF last — it is always re-encoded to PNG anyway.
+    /// Every present representation is tried, so an oversized one doesn't hide a compact one.
+    nonisolated static let imageTypes: [UTType] = [.png, .gif, .heic, .jpeg, .webP, .tiff]
+
+    /// U+FFFC OBJECT REPLACEMENT CHARACTER: the placeholder Cocoa text views put in the plain-text
+    /// representation for every attachment (image, file) of a copied selection.
+    nonisolated static let attachmentPlaceholder = "\u{FFFC}"
+
+    var onCapture: ((CapturedContent) -> Void)?
+    private(set) var isRunning = false
+
+    /// The pasteboard being watched (`.general` in the app; a private named pasteboard in tests).
+    let pasteboard: NSPasteboard
+
+    private let preferences: Preferences
+    private var timer: Timer?
+    private var lastChangeCount: Int
+    /// Change counts produced by our own writes (most recent last, bounded).
+    private var ownChangeCounts: [Int] = []
+    /// Bumped on every detected change; a background read only delivers if it is still the latest.
+    private var readGeneration = 0
+    /// The most recent change the monitor decided not to record, and why. Lets `{{clipboard}}` leave
+    /// out a copy that was skipped for privacy (excluded app, concealed, transient) even when the
+    /// copy itself carries no marker.
+    private(set) var lastSkip: (changeCount: Int, reason: SkipReason)?
+
+    // App-switch tracking (only while running), so a copy followed by a quick switch to another app
+    // is still checked against the app it was made in.
+    private var activationObserver: NSObjectProtocol?
+    private var currentFrontmost: NSRunningApplication?
+    /// Apps that stopped being frontmost, with the system uptime at which they did (newest last).
+    private var deactivations: [(app: NSRunningApplication, uptime: TimeInterval)] = []
+    private var lastPollUptime: TimeInterval = 0
+
+    init(preferences: Preferences, pasteboard: NSPasteboard = .general) {
+        self.preferences = preferences
+        self.pasteboard = pasteboard
+        self.lastChangeCount = pasteboard.changeCount
+    }
+
+    /// macOS 15.4+ pasteboard privacy state for this app ("Paste from Other Apps" in System Settings).
+    /// `.alwaysDeny` means capture cannot work; the UI should explain how to allow it.
+    var pasteboardAccessBehavior: NSPasteboard.AccessBehavior { pasteboard.accessBehavior }
+
+    /// Starts polling. Content that is already on the pasteboard is not captured (so resuming after a
+    /// pause does not record what was copied while paused, and relaunching does not re-capture).
+    func start() {
+        guard !isRunning else { return }
+        isRunning = true
+        lastChangeCount = pasteboard.changeCount
+        lastPollUptime = ProcessInfo.processInfo.systemUptime
+        startTrackingAppSwitches()
+        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] timer in
+            MainActor.assumeIsolated {
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.checkForChanges()
+            }
+        }
+        timer.tolerance = 0.05
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+        Log.clipboard.info("Clipboard monitor started")
+    }
+
+    func stop() {
+        guard isRunning else { return }
+        timer?.invalidate()
+        timer = nil
+        isRunning = false
+        readGeneration &+= 1   // a read still in flight must not deliver after stop()
+        stopTrackingAppSwitches()
+        Log.clipboard.info("Clipboard monitor stopped")
+    }
+
+    /// Call after every pasteboard write the app makes, with the resulting change count.
+    func noteOwnWrite(changeCount: Int) {
+        ownChangeCounts.append(changeCount)
+        if ownChangeCounts.count > 16 { ownChangeCounts.removeFirst(ownChangeCounts.count - 16) }
+    }
+
+    /// Polls once, immediately. Called by the timer; also usable to force a check (e.g. right before
+    /// the panel opens). Does nothing while the monitor is stopped (paused, demo mode), so the
+    /// pasteboard is never read then.
+    ///
+    /// The skip rules that need only metadata run synchronously; the content is read on a background
+    /// task and delivered to `onCapture` on the main actor. Returns that task (nil when nothing is
+    /// read), so callers and tests can await the delivery.
+    @discardableResult
+    func checkForChanges() -> Task<Void, Never>? {
+        guard isRunning else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Any app that was frontmost since the previous poll may have made this change.
+        let windowStart = min(lastPollUptime, now - Self.appSwitchGrace)
+        lastPollUptime = now
+
+        let current = pasteboard.changeCount
+        guard current != lastChangeCount else { return nil }
+        lastChangeCount = current
+        readGeneration &+= 1
+        if ownChangeCounts.contains(current) { return nil }
+
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        let recent = deactivations.filter { $0.uptime >= windowStart && $0.app != frontmost }.map(\.app)
+        switch Self.preflight(pasteboard, preferences: preferences, frontmostApp: frontmost, recentApps: recent) {
+        case .skipped(let reason):
+            lastSkip = (current, reason)
+            Log.clipboard.debug("Skipped pasteboard change: \(reason.rawValue, privacy: .public)")
+            return nil
+        case .read(let plan):
+            let generation = readGeneration
+            let box = PasteboardBox(pasteboard)
+            return Task.detached(priority: .userInitiated) { [weak self] in
+                let result = Self.read(box.pasteboard, plan: plan)
+                await self?.deliver(result, plan: plan, generation: generation)
+            }
+        }
+    }
+
+    /// Hands a background read to `onCapture` unless it went stale while it was being read.
+    private func deliver(_ result: Examination, plan: ReadPlan, generation: Int) {
+        guard isRunning, generation == readGeneration,
+              pasteboard.changeCount == plan.changeCount,
+              !ownChangeCounts.contains(plan.changeCount) else {
+            Log.clipboard.debug("Dropped a stale pasteboard read")
+            return
+        }
+        switch result {
+        case .captured(let content):
+            Log.clipboard.debug("Captured \(content.payload.logDescription, privacy: .public)")
+            onCapture?(content)
+        case .skipped(let reason):
+            lastSkip = (plan.changeCount, reason)
+            Log.clipboard.debug("Skipped pasteboard change: \(reason.rawValue, privacy: .public)")
+        }
+    }
+
+    // MARK: App switches
+
+    private func startTrackingAppSwitches() {
+        currentFrontmost = NSWorkspace.shared.frontmostApplication
+        deactivations = []
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { self?.noteActivation(of: app) }
+        }
+    }
+
+    private func stopTrackingAppSwitches() {
+        if let activationObserver { NSWorkspace.shared.notificationCenter.removeObserver(activationObserver) }
+        activationObserver = nil
+        currentFrontmost = nil
+        deactivations = []
+    }
+
+    private func noteActivation(of app: NSRunningApplication?) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let previous = currentFrontmost, previous != app {
+            deactivations.append((previous, now))
+            deactivations.removeAll { now - $0.uptime > 10 }
+            if deactivations.count > 8 { deactivations.removeFirst(deactivations.count - 8) }
+        }
+        currentFrontmost = app
+    }
+
+    // MARK: Reading
+
+    enum Examination: Sendable {
+        case captured(CapturedContent)
+        case skipped(SkipReason)
+
+        var content: CapturedContent? {
+            if case .captured(let content) = self { return content }
+            return nil
+        }
+
+        var skipReason: SkipReason? {
+            if case .skipped(let reason) = self { return reason }
+            return nil
+        }
+    }
+
+    /// What the off-main read needs: the metadata the preflight saw plus a snapshot of the relevant
+    /// preferences (the `@MainActor` `Preferences` is never touched off the main actor).
+    struct ReadPlan: Sendable {
+        var typeNames: Set<String>
+        var changeCount: Int
+        var bundleID: String?
+        var appName: String?
+        var captureFiles: Bool
+        var captureImages: Bool
+        var captureRichText: Bool
+        var excludedBundleIDs: [String]
+    }
+
+    enum Preflight: Sendable {
+        case skipped(SkipReason)
+        case read(ReadPlan)
+    }
+
+    /// Reads the current pasteboard contents and applies every skip rule. Returns nil when nothing
+    /// should be recorded. Pure apart from reading `pasteboard`; safe to call with a private pasteboard.
+    static func extract(
+        from pasteboard: NSPasteboard,
+        preferences: Preferences,
+        frontmostApp: NSRunningApplication?
+    ) -> CapturedContent? {
+        examine(pasteboard, preferences: preferences, frontmostApp: frontmostApp).content
+    }
+
+    /// Like `extract`, but also says why content was skipped. Runs `preflight` and `read` on the
+    /// caller's thread (the monitor itself reads off the main thread).
+    /// - Parameter recentApps: apps that were frontmost since the previous poll; a copy is skipped when
+    ///   any of them is excluded. Attribution always uses `frontmostApp`.
+    static func examine(
+        _ pasteboard: NSPasteboard,
+        preferences: Preferences,
+        frontmostApp: NSRunningApplication?,
+        recentApps: [NSRunningApplication] = []
+    ) -> Examination {
+        switch preflight(pasteboard, preferences: preferences, frontmostApp: frontmostApp, recentApps: recentApps) {
+        case .skipped(let reason): .skipped(reason)
+        case .read(let plan): read(pasteboard, plan: plan)
+        }
+    }
+
+    /// Main-actor phase: metadata only (type names and the source app — reading them never triggers
+    /// the pasteboard privacy alert and never waits for a provider).
+    static func preflight(
+        _ pasteboard: NSPasteboard,
+        preferences: Preferences,
+        frontmostApp: NSRunningApplication?,
+        recentApps: [NSRunningApplication] = []
+    ) -> Preflight {
+        let changeCount = pasteboard.changeCount
+
+        // 1. Types.
+        let typeNames = allTypeNames(on: pasteboard)
+        guard !typeNames.isEmpty else { return .skipped(.empty) }
+        if typeNames.contains(AppEnvironment.markerPasteboardType.rawValue) { return .skipped(.ownWrite) }
+        if !typeNames.isDisjoint(with: transientTypes) { return .skipped(.transient) }
+        if preferences.ignoreConcealed, !typeNames.isDisjoint(with: concealedTypes) {
+            return .skipped(.concealed)
+        }
+
+        // 2. Source app: the frontmost app at detection time, and any app frontmost since the last poll.
+        let excluded = preferences.excludedBundleIDs
+        if isExcluded(frontmostApp?.bundleIdentifier, by: excluded) { return .skipped(.excludedApp) }
+        if recentApps.contains(where: { isExcluded($0.bundleIdentifier, by: excluded) }) {
+            return .skipped(.excludedApp)
+        }
+
+        return .read(ReadPlan(
+            typeNames: typeNames, changeCount: changeCount,
+            bundleID: frontmostApp?.bundleIdentifier, appName: frontmostApp?.localizedName,
+            captureFiles: preferences.captureFiles, captureImages: preferences.captureImages,
+            captureRichText: preferences.captureRichText, excludedBundleIDs: excluded
+        ))
+    }
+
+    /// Background phase: reads the content. May block while a provider (Universal Clipboard, a lazily
+    /// promised image) delivers data, so the monitor calls it off the main thread. Uses only `plan`.
+    nonisolated static func read(_ pasteboard: NSPasteboard, plan: ReadPlan) -> Examination {
+        let typeNames = plan.typeNames
+        var bundleID = plan.bundleID
+        var appName = plan.appName
+        // Checked before every content read: once the pasteboard has moved on, nothing more is read
+        // (in particular not a newer write's promised data, which may be our own).
+        func superseded() -> Bool { pasteboard.changeCount != plan.changeCount }
+
+        // 2b. Declared writer (nspasteboard.org). Read before any content, so an excluded copy is
+        // never read. It can only tighten exclusion; attribution changes only for an installed app.
+        if typeNames.contains(sourceMarkerType),
+           let marker = pasteboard.string(forType: .init(sourceMarkerType))?
+               .trimmingCharacters(in: .whitespacesAndNewlines),
+           !marker.isEmpty {
+            if isExcluded(marker, by: plan.excludedBundleIDs) { return .skipped(.excludedApp) }
+            if marker.caseInsensitiveCompare(bundleID ?? "") != .orderedSame,
+               let name = installedAppName(bundleID: marker) {
+                bundleID = marker
+                appName = name
+            }
+        }
+
+        let concealed = !typeNames.isDisjoint(with: concealedTypes)
+        func make(_ payload: CapturedContent.Payload) -> Examination {
+            .captured(CapturedContent(payload: payload, sourceBundleID: bundleID, sourceAppName: appName,
+                                      changeCount: plan.changeCount, capturedAt: .now, isConcealed: concealed))
+        }
+
+        // 3. File URLs.
+        if typeNames.contains(NSPasteboard.PasteboardType.fileURL.rawValue)
+            || typeNames.contains("NSFilenamesPboardType") {
+            if superseded() { return .skipped(.superseded) }
+            let urls = (pasteboard.readObjects(forClasses: [NSURL.self],
+                                               options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            let fileURLs = urls.filter(\.isFileURL)
+            if !fileURLs.isEmpty {
+                guard plan.captureFiles else { return .skipped(.filesDisabled) }
+                return make(.files(fileURLs))
+            }
+        }
+
+        // 4. Image — only when there is no meaningful string next to it (or the string is just a URL).
+        // Attachment placeholders don't count: a text view copying just an image writes "\u{FFFC}".
+        if superseded() { return .skipped(.superseded) }
+        let string = readString(from: pasteboard, typeNames: typeNames)
+        let visible = string.map { $0.replacingOccurrences(of: attachmentPlaceholder, with: "") }
+        let noMeaningfulText = visible.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true
+        let presentImageTypes = imageTypes.filter { typeNames.contains($0.identifier) }
+        if !presentImageTypes.isEmpty, noMeaningfulText || visible.map(isSingleURL) == true {
+            guard plan.captureImages else { return .skipped(.imagesDisabled) }
+            var sawTooLarge = false
+            for imageType in presentImageTypes {
+                if superseded() { return .skipped(.superseded) }
+                // Empty: promised but not delivered — try the next representation.
+                guard let data = pasteboard.data(forType: NSPasteboard.PasteboardType(imageType.identifier)),
+                      !data.isEmpty else { continue }
+                switch fit(data, as: imageType) {
+                case .fits(let image, let uti): return make(.image(image, uti: uti))
+                case .tooLarge: sawTooLarge = true
+                }
+            }
+            if sawTooLarge { return .skipped(.imageTooLarge) }
+            // No representation delivered: fall through to text.
+        }
+
+        // 4b. An attachment-only selection from a Cocoa text view (TextEdit, Mail, Notes, Messages…):
+        // no image type, only RTFD whose single attachment is the image.
+        var rtfdText: String?
+        if noMeaningfulText, typeNames.contains(NSPasteboard.PasteboardType.rtfd.rawValue) {
+            // A string of just placeholders: the selection is attachments only, nothing else to record.
+            if string?.contains(attachmentPlaceholder) == true, !plan.captureImages {
+                return .skipped(.imagesDisabled)
+            }
+            if superseded() { return .skipped(.superseded) }
+            switch readAttachmentImage(from: pasteboard) {
+            case .image(let image, let uti):
+                guard plan.captureImages else { return .skipped(.imagesDisabled) }
+                return make(.image(image, uti: uti))
+            case .tooLarge:
+                // Without a plain string, an oversized RTFD may just be a long document: try its RTF.
+                if string != nil { return .skipped(plan.captureImages ? .imageTooLarge : .imagesDisabled) }
+            case .noImage(let text):
+                rtfdText = text
+            }
+        }
+
+        // 5. Text (+ RTF / HTML). RTF is read when it is kept, or to derive the text when there is none.
+        if superseded() { return .skipped(.superseded) }
+        var rtf: Data?
+        if plan.captureRichText || string == nil {
+            rtf = readFormatting(.rtf, from: pasteboard, typeNames: typeNames, maxBytes: maxRTFBytes)
+        }
+        var text = string
+        if text == nil, let rtf {
+            // Some apps only provide RTF; derive the plain text from it.
+            text = (try? NSAttributedString(data: rtf, options: [.documentType: NSAttributedString.DocumentType.rtf],
+                                            documentAttributes: nil))?.string
+        }
+        if text == nil { text = rtfdText }
+        guard var text else { return .skipped(.unsupported) }
+        // Attachment placeholders are invisible noise: store and dedupe by the visible text.
+        text = text.replacingOccurrences(of: attachmentPlaceholder, with: "")
+        guard text.utf8.count <= maxTextBytes else { return .skipped(.textTooLarge) }
+        guard text.contains(where: { !$0.isWhitespace }) else { return .skipped(.whitespaceOnly) }
+        guard plan.captureRichText else { return make(.text(text, rtf: nil, html: nil)) }
+        // Raw HTML bytes, never parsed here (HTML import needs WebKit on the main thread).
+        let html = readFormatting(.html, from: pasteboard, typeNames: typeNames, maxBytes: maxHTMLBytes)
+        return make(.text(text, rtf: rtf, html: html))
+    }
+
+    /// Exclusion rule: an excluded bundle ID matches itself and every ID nested under it
+    /// ("com.apple.Passwords" covers "com.apple.Passwords.MenuBarExtra", not "com.apple.PasswordsX").
+    /// Bundle IDs are compared case-insensitively, as Launch Services does.
+    nonisolated static func isExcluded(_ bundleID: String?, by excludedBundleIDs: [String]) -> Bool {
+        guard let id = bundleID?.lowercased(), !id.isEmpty else { return false }
+        return excludedBundleIDs.contains { entry in
+            let excluded = entry.lowercased()
+            return !excluded.isEmpty && (id == excluded || id.hasPrefix(excluded + "."))
+        }
+    }
+
+    // MARK: Private helpers
+
+    /// Union of the pasteboard's types and every item's types.
+    private static func allTypeNames(on pasteboard: NSPasteboard) -> Set<String> {
+        var names = Set((pasteboard.types ?? []).map(\.rawValue))
+        for item in pasteboard.pasteboardItems ?? [] {
+            names.formUnion(item.types.map(\.rawValue))
+        }
+        return names
+    }
+
+    nonisolated private static func readString(from pasteboard: NSPasteboard, typeNames: Set<String>) -> String? {
+        if let string = pasteboard.string(forType: .string) { return string }
+        if typeNames.contains(NSPasteboard.PasteboardType.URL.rawValue) {
+            return pasteboard.string(forType: .URL)
+        }
+        return nil
+    }
+
+    nonisolated private static func readFormatting(
+        _ type: NSPasteboard.PasteboardType, from pasteboard: NSPasteboard, typeNames: Set<String>, maxBytes: Int
+    ) -> Data? {
+        guard typeNames.contains(type.rawValue),
+              let data = pasteboard.data(forType: type), !data.isEmpty, data.count <= maxBytes else { return nil }
+        return data
+    }
+
+    private enum ImageFit {
+        case fits(Data, uti: String)
+        case tooLarge
+    }
+
+    /// Applies the size cap. An oversized TIFF (raw pixels) is re-encoded as PNG and kept if that fits.
+    nonisolated private static func fit(_ data: Data, as type: UTType) -> ImageFit {
+        if data.count <= maxImageBytes { return .fits(data, uti: type.identifier) }
+        guard type == .tiff, data.count <= maxRawTIFFBytes else { return .tooLarge }
+        guard let png = ImageProcessing.converted(data, to: .png), png.count <= maxImageBytes else { return .tooLarge }
+        return .fits(png, uti: UTType.png.identifier)
+    }
+
+    private enum AttachmentRead {
+        case image(Data, uti: String)
+        case tooLarge
+        /// No single image attachment; carries the RTFD's text (for apps that provide no plain string).
+        case noImage(text: String?)
+    }
+
+    /// The image of an RTFD whose only content is one image attachment.
+    nonisolated private static func readAttachmentImage(from pasteboard: NSPasteboard) -> AttachmentRead {
+        guard let rtfd = pasteboard.data(forType: .rtfd), !rtfd.isEmpty else { return .noImage(text: nil) }
+        // The attachment plus a little RTF; a TIFF attachment may be converted like a raw TIFF.
+        guard rtfd.count <= maxRawTIFFBytes + maxRTFBytes else { return .tooLarge }
+        guard let attributed = NSAttributedString(rtfd: rtfd, documentAttributes: nil) else { return .noImage(text: nil) }
+        let visibleText = attributed.string.replacingOccurrences(of: attachmentPlaceholder, with: "")
+        guard visibleText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return .noImage(text: attributed.string)
+        }
+        var attachments: [NSTextAttachment] = []
+        attributed.enumerateAttribute(.attachment, in: NSRange(location: 0, length: attributed.length)) { value, _, _ in
+            if let attachment = value as? NSTextAttachment { attachments.append(attachment) }
+        }
+        guard attachments.count == 1, let attachment = attachments.first else { return .noImage(text: nil) }
+        let wrapper = attachment.fileWrapper
+        guard let data = (wrapper?.isRegularFile == true ? wrapper?.regularFileContents : nil) ?? attachment.contents,
+              !data.isEmpty else { return .noImage(text: nil) }
+        // What ImageIO can decode decides, not the file name: a PDF or SVG attachment is not captured.
+        guard let detected = ImageProcessing.detectedType(data), detected.conforms(to: .image) else {
+            return .noImage(text: nil)
+        }
+        if imageTypes.contains(detected) {
+            switch fit(data, as: detected) {
+            case .fits(let image, let uti): return .image(image, uti: uti)
+            case .tooLarge: return .tooLarge
+            }
+        }
+        // BMP, ICNS, …: stored as PNG.
+        guard data.count <= maxRawTIFFBytes else { return .tooLarge }
+        guard let png = ImageProcessing.converted(data, to: .png) else { return .noImage(text: nil) }
+        guard png.count <= maxImageBytes else { return .tooLarge }
+        return .image(png, uti: UTType.png.identifier)
+    }
+
+    /// Display name of the installed app with this bundle ID, nil when none is installed.
+    nonisolated private static func installedAppName(bundleID: String) -> String? {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else { return nil }
+        let bundle = Bundle(url: url)
+        let keys = ["CFBundleDisplayName", "CFBundleName"]
+        for key in keys {
+            if let name = (bundle?.localizedInfoDictionary?[key] ?? bundle?.infoDictionary?[key]) as? String,
+               !name.isEmpty { return name }
+        }
+        return url.deletingPathExtension().lastPathComponent
+    }
+
+    /// True when `string` is a single token that parses as a URL with a scheme (web link, file URL,
+    /// data URL) — browsers put the image's address next to the image data.
+    nonisolated static func isSingleURL(_ string: String) -> Bool {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains(where: { $0.isWhitespace }),
+              let url = URL(string: trimmed), let scheme = url.scheme?.lowercased() else { return false }
+        switch scheme {
+        case "http", "https", "ftp": return url.host?.isEmpty == false
+        case "file", "data", "blob": return true
+        default: return false
+        }
+    }
+}
+
+/// Carries the pasteboard into the background read. NSPasteboard has no Sendable annotation; reading
+/// from a background thread is supported (the pasteboard server serializes access).
+private struct PasteboardBox: @unchecked Sendable {
+    let pasteboard: NSPasteboard
+    init(_ pasteboard: NSPasteboard) { self.pasteboard = pasteboard }
+}
